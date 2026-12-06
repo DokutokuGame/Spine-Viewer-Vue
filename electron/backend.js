@@ -6,7 +6,8 @@ const fs = require('fs-extra')
 
 app.commandLine.appendSwitch('charset', 'utf-8');
 process.env.CACHE_PATH = path.join(__dirname, 'cache')
-process.env.FFMPEG_PATH = path.join(__dirname, 'ffmpeg', 'ffmpeg.exe');
+const bundledFfmpeg = path.join(__dirname, 'ffmpeg', 'ffmpeg.exe')
+const ffmpegPath = process.env.FFMPEG_PATH || (fs.existsSync(bundledFfmpeg) ? bundledFfmpeg : 'ffmpeg')
 
 let win;
 
@@ -88,10 +89,6 @@ app.whenReady().then(() => {
     } else {
         fs.emptydir(process.env.CACHE_PATH).then(() => console.log('Clear cache'))
     }
-    if (!fs.existsSync(process.env.FFMPEG_PATH)) {
-        log.error = 'ffmpeg not found!'
-    }
-
     createWindow(log)
 
     session.defaultSession.webRequest.onBeforeRequest({urls: ['file://*']}, (details, callback) => {
@@ -149,9 +146,7 @@ app.whenReady().then(() => {
     })
     ipcMain.handle('prepare-export', (ev) => {
         const pngPath = path.join(process.env.CACHE_PATH, 'png')
-        if (!fs.existsSync(pngPath)) {
-            fs.mkdirSync(pngPath, {recursive: true});
-        }
+        return fs.emptyDir(pngPath)
     })
     ipcMain.handle('save-image-cache', (ev, image) => saveBase64Image(image))
     ipcMain.handle('compose', (ev, options) => {
@@ -176,22 +171,35 @@ app.whenReady().then(() => {
                 fs.move(imagePath, outputPath).then(() => {
                     win.webContents.send('export-complete')
                 }).catch(error => {
-                    win.webContents.send('logging', {name: 'move', error})
+                    win.webContents.send('export-error', error.message)
                 })
                 return
             default:
                 break
         }
-        const ffmpegProcess = spawn(process.env.FFMPEG_PATH, ffmpegArgs)
+        const ffmpegProcess = spawn(ffmpegPath, ffmpegArgs, {windowsHide: true})
+        let spawnError
+        let stderr = ''
+        ffmpegProcess.on('error', error => {
+            spawnError = error
+        })
         ffmpegProcess.stdout.on('data', (data) => {
             win.webContents.send('logging', {name: 'ffmpeg', stdout: data.toString()})
         })
         ffmpegProcess.stderr.on('data', (data) => {
+            stderr = (stderr + data).slice(-1500)
             win.webContents.send('logging', {name: 'ffmpeg', stderr: data.toString()})
         })
         ffmpegProcess.on('close', (code) => {
-            fs.remove(imagePath).then(() => {
-                win.webContents.send('export-complete')
+            fs.remove(imagePath).catch(error => console.error(error)).then(() => {
+                if (spawnError || code !== 0) {
+                    const message = spawnError?.code === 'ENOENT'
+                        ? '找不到 FFmpeg。请将 ffmpeg 加到 PATH，或设置 FFMPEG_PATH。'
+                        : spawnError?.message || stderr || `FFmpeg exited with code ${code}`
+                    win.webContents.send('export-error', message)
+                } else {
+                    win.webContents.send('export-complete')
+                }
             })
         })
     })

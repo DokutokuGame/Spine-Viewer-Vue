@@ -19,7 +19,6 @@ import {inject, onMounted, reactive, watch, onUnmounted} from "vue";
 import {getById} from "@/utils/util";
 import {useAppStore} from "@/stores/app";
 import * as PIXI from "pixi.js";
-import {Spine} from "pixi-spine";
 
 const appStore = useAppStore()
 
@@ -44,17 +43,6 @@ const boneLabelsContainers = new Map();
 
 // 创建骨骼名称标签
 function createBoneLabels(spine) {
-    if (!spine || !spine.skeleton || !spine.skeleton.slots) return;
-    
-    // 如果已经为这个spine创建了标签，先清理
-    if (boneLabelsContainers.has(spine)) {
-        const oldData = boneLabelsContainers.get(spine);
-        if (oldData.container.parent) {
-            oldData.container.parent.removeChild(oldData.container);
-        }
-        oldData.container.destroy({ children: true });
-        boneLabelsContainers.delete(spine);
-    }
     
     // 创建一个新的容器来存放所有插槽名称标签
     const labelsContainer = new PIXI.Container();
@@ -64,8 +52,7 @@ function createBoneLabels(spine) {
     
     // 为每个插槽创建文本标签
     spine.skeleton.slots.forEach(slot => {
-        // 跳过没有名称的插槽
-        if (!slot.data || !slot.data.name) return;
+        if (!slot.data?.name || !slot.bone) return;
         
         const text = new PIXI.Text(slot.data.name, {
             fontFamily: 'Arial',
@@ -77,14 +64,6 @@ function createBoneLabels(spine) {
         });
         
         text.anchor.set(0.5);
-        // 获取插槽所属的骨骼
-        const bone = slot.bone;
-        if (!bone) return;
-        
-        // 计算插槽在世界坐标系中的位置
-        const worldX = spine.x + bone.worldX * spine.scale.x;
-        const worldY = spine.y + bone.worldY * spine.scale.y;
-        text.position.set(worldX, worldY);
         labelsContainer.addChild(text);
     });
     
@@ -128,10 +107,12 @@ function updateBoneLabelPosition(spine) {
         if (textIndex < container.children.length) {
             const text = container.children[textIndex++];
             // 获取插槽所属的骨骼
-            const bone = slot.bone;
+            const bone = slot.bone.appliedPose ?? slot.bone;
             // 计算插槽在世界坐标系中的初始位置
-            let worldX = spine.x + bone.worldX * spine.scale.x;
-            let worldY = spine.y + bone.worldY * spine.scale.y;
+            const worldX = spine.x + bone.worldX * spine.scale.x;
+            const skeletonY = spine.modernVersion ? -bone.worldY : bone.worldY;
+            const initialWorldY = spine.y + skeletonY * spine.scale.y;
+            let worldY = initialWorldY;
             text.position.set(worldX, worldY);
 
             // 获取当前标签的边界框
@@ -163,7 +144,7 @@ function updateBoneLabelPosition(spine) {
              // 如果尝试次数过多仍重叠，则将其移回原始位置（或提供其他回退逻辑）
              if (attempts >= maxAttempts && overlaps) {
                  console.warn(`Could not resolve overlap for label "${slot.data.name}" after ${maxAttempts} attempts.`);
-                 worldY = spine.y + bone.worldY * spine.scale.y; // Reset to original Y
+                 worldY = initialWorldY;
                  text.position.set(worldX, worldY);
                  currentBounds = text.getBounds(); // Reset bounds
             }
@@ -195,83 +176,27 @@ function updateBoneLabels() {
 
 // 清理骨骼名称标签
 function cleanupBoneLabels() {
-    boneLabelsContainers.forEach((data, spine) => {
-        if (data.container.parent) {
-            data.container.parent.removeChild(data.container);
+    boneLabelsContainers.forEach(({container}) => {
+        if (!container.destroyed) {
+            container.parent?.removeChild(container);
+            container.destroy({children: true});
         }
-        data.container.destroy({ children: true });
     });
     boneLabelsContainers.clear();
 }
 
 // 更新Spine模型，供App.vue调用
 function updateSpineModels() {
-    // 清理旧的标签
     cleanupBoneLabels();
-    
-    // 为当前活动容器中的所有Spine对象创建新标签
-    const activeContainer = appStore.getActive();
-    if (activeContainer && activeContainer.stage) {
-        // 延迟执行，确保Spine模型已经完全加载
-        setTimeout(() => {
-            console.log("更新骨骼名称标签，当前显示状态:", appStore.showBoneNames);
-            console.log("舞台子元素数量:", activeContainer.stage.children.length);
-            
-            activeContainer.stage.children.forEach(child => {
-                if (child instanceof Spine) {
-                    console.log("找到Spine对象:", child);
-                    createBoneLabels(child);
-                }
-            });
-            
-            // 强制更新一次
-            updateBoneLabels();
-        }, 200); // 增加延迟时间，确保模型完全加载
+    if (appStore.showBoneNames) {
+        appStore.getActive()?.models.forEach(createBoneLabels);
     }
 }
 
-// 暴露方法给父组件
-defineExpose({
-    updateSpineModels
-});
+defineExpose({updateSpineModels});
 
-// 监听骨骼名称显示开关的变化
-watch(() => appStore.showBoneNames, (show) => {
-    console.log("骨骼名称显示开关变化:", show);
-    
-    boneLabelsContainers.forEach(data => {
-        data.container.visible = show;
-    });
-    
-    // 如果开启显示，强制更新一次位置
-    if (show) {
-        updateBoneLabels();
-    }
-});
-
-// 监听活动容器的变化，更新骨骼名称标签
-watch(() => appStore.activeIndex, () => {
-    // 清理旧的标签
-    cleanupBoneLabels();
-    
-    // 为当前活动容器中的所有Spine对象创建新标签
-    const activeContainer = appStore.getActive();
-    if (activeContainer && activeContainer.stage) {
-        // 延迟执行，确保Spine模型已经完全加载
-        setTimeout(() => {
-            console.log("活动容器变化，更新骨骼名称标签");
-            
-            activeContainer.stage.children.forEach(child => {
-                if (child instanceof Spine) {
-                    createBoneLabels(child);
-                }
-            });
-            
-            // 强制更新一次
-            updateBoneLabels();
-        }, 200); // 增加延迟时间，确保模型完全加载
-    }
-});
+watch(() => appStore.showBoneNames, updateSpineModels);
+watch(() => appStore.active.container, updateSpineModels);
 
 // 在每一帧更新骨骼名称标签的位置
 pixiApp.ticker.add(updateBoneLabels);
@@ -323,23 +248,7 @@ onMounted(() => {
         })
     })
     
-    // 初始化骨骼名称标签
-    // 延迟执行，确保Spine模型已经完全加载
-    setTimeout(() => {
-        console.log("初始化骨骼名称标签");
-        
-        const activeContainer = appStore.getActive();
-        if (activeContainer && activeContainer.stage) {
-            activeContainer.stage.children.forEach(child => {
-                if (child instanceof Spine) {
-                    createBoneLabels(child);
-                }
-            });
-            
-            // 强制更新一次
-            updateBoneLabels();
-        }
-    }, 200); // 增加延迟时间，确保模型完全加载
+    updateSpineModels();
 })
 
 // 在组件销毁时清理资源
@@ -367,7 +276,7 @@ pixiApp.view.addEventListener('wheel', (ev) => {
         active.background.x -= (ev.offsetX - active.background.x) * (newScale / originalScale - 1);
         active.background.y -= (ev.offsetY - active.background.y) * (newScale / originalScale - 1);
     } else {
-        if (active.textures.length <= 0) return
+        if (!active.models.length) return
         const originalScale = active.data.zoom
         const scaleFactor = ev.deltaY > 0 ? 0.95 : 1.05;
         const newScale = Math.min(Math.max(originalScale * scaleFactor, minScale), maxScale)
@@ -381,7 +290,8 @@ pixiApp.view.addEventListener('wheel', (ev) => {
 let isDragging = false;
 let mouseX, mouseY, deltaX, deltaY;
 pixiApp.view.addEventListener('pointerdown', (ev) => {
-    if (appStore.getActive().textures.length === 0 && !appStore.getActive().background) return
+    const active = appStore.getActive()
+    if (!active.models.length && !active.background) return
     if (ev.button === 0) {
         isDragging = true;
         mouseX = ev.clientX;
@@ -399,7 +309,7 @@ pixiApp.view.addEventListener('pointermove', (ev) => {
             active.background.position.x += deltaX
             active.background.position.y += deltaY
         } else {
-            if (active.textures.length === 0) return
+            if (!active.models.length) return
             active.data.position.x += deltaX
             active.data.position.y += deltaY
         }

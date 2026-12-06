@@ -217,6 +217,7 @@
 <script setup>
 import {computed, inject, onMounted, ref, watch} from "vue";
 import {createTag, getFileUrl, getUrlsByPaths, makeSwitcher} from "@/utils/util";
+import {isSkeletonFile} from "@/utils/spineVersion";
 import {useExportStore} from "@/stores/export";
 import {useAppStore} from "@/stores/app";
 import {useI18n} from "vue-i18n";
@@ -303,10 +304,8 @@ const removeBackgroundImage = () => {
 
 const resetSlots = () => {
     data.value.slots.forEach(slot => {
-        slot.color.a = slot.data.color.a
-        // if (slot.currentMesh) {
-        //     slot.currentMesh.alpha = 1
-        // }
+        if (slot.resetOpacity) slot.resetOpacity()
+        else slot.color.a = slot.data.color.a
     })
 }
 
@@ -335,7 +334,7 @@ onMounted(() => {
     })
     fileInput.value.addEventListener('change', () => {
         if (fileInput.value.files.length > 0) {
-            const filePaths = Array.from(fileInput.value.files).map(f => f.path).filter(p => p.endsWith('skel') || p.endsWith('json'))
+            const filePaths = Array.from(fileInput.value.files).map(f => f.path).filter(isSkeletonFile)
             if (filePaths.length > 0) {
                 const fileUrls = getUrlsByPaths(filePaths)
                 emit('load', fileUrls)

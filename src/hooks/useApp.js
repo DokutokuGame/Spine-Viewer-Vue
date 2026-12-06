@@ -8,7 +8,7 @@ export default (appStore, pixiApp) => {
 
     const removeContainer = () => {
         if (appStore.active.count <= 1) return
-        pixiApp.stage.removeChildAt(appStore.activeIndex)
+        pixiApp.stage.removeChildAt(appStore.activeIndex).destroy({children: true})
         appStore.removeContainer()
     }
 
@@ -27,7 +27,7 @@ export default (appStore, pixiApp) => {
     const resetAll = () => {
         appStore.reset()
         appStore.addContainer(pixiApp.view.clientWidth / 2, pixiApp.view.clientHeight / 2, 'Container')
-        pixiApp.stage.removeChildren()
+        pixiApp.stage.removeChildren().forEach(stage => stage.destroy({children: true}))
         pixiApp.stage.addChild(appStore.getActive().stage)
         appStore.items.changed = !appStore.items.changed
     }

@@ -21,6 +21,8 @@ import ControlBar from "@/components/Control.vue";
 import GlobalSide from "@/components/GlobalSide.vue";
 import * as PIXI from 'pixi.js'
 import {Spine, TextureAtlasPage} from "pixi-spine";
+import {isSkeletonFile, readSpineVersion} from "@/utils/spineVersion";
+import {loadModernSpine} from "@/utils/modernSpine";
 import {getById, getUrlsByPaths, makeSwitcher} from "@/utils/util";
 import {onMounted, provide, ref, toRefs, watch} from "vue";
 import {useExportStore} from "@/stores/export";
@@ -73,17 +75,22 @@ const pixiApp = new PIXI.Application({
     preserveDrawingBuffer: true,
     resolution: window.devicePixelRatio
 });
-pixiApp.loader.pre((resource, next) => {
-    pixiApp.loader.defaultQueryString = `t=${Date.now()}`
-    next()
-})
-pixiApp.loader.use((resource, next) => {
-    for (const key of [resource.name, resource.url]) {
-        PIXI.Texture.removeFromCache(key)
-        PIXI.BaseTexture.removeFromCache(key)
-    }
-    next()
-})
+function configureAssetLoader(loader) {
+    loader.pre((resource, next) => {
+        loader.defaultQueryString = `t=${Date.now()}`
+        next()
+    })
+    loader.use((resource, next) => {
+        for (const key of [resource.name, resource.url]) {
+            PIXI.Texture.removeFromCache(key)
+            PIXI.BaseTexture.removeFromCache(key)
+        }
+        next()
+    })
+    return loader
+}
+
+configureAssetLoader(pixiApp.loader)
 
 provide('pixiApp', pixiApp)
 
@@ -126,11 +133,12 @@ const exportAnimation = () => {
             c.update(0)
         })
         setTimeout(animate, 100)
-    })
+    }).catch(error => handleExportError(error.message))
 
     function animate() {
         if (exportStore.renderComplete()) {
             ipcRenderer.invoke('compose', {format, framerate, filename, path})
+                .catch(error => handleExportError(error.message))
             exportStore.setStatus(t('export.composing'))
             appStore.containers.forEach(c => {
                 c.update(standard.duration)
@@ -138,6 +146,7 @@ const exportAnimation = () => {
             return
         }
         const index = exportStore.progress.current
+        pixiApp.render()
         const imageData = pixiApp.view.toDataURL('image/png')
         ipcRenderer.invoke('save-image-cache', {
             index: String(index).padStart(5, '0'),
@@ -148,7 +157,7 @@ const exportAnimation = () => {
                 c.update(delta)
             })
             animate()
-        })
+        }).catch(error => handleExportError(error.message))
 
     }
 
@@ -161,10 +170,22 @@ const exportAnimation = () => {
 
 }
 
-ipcRenderer.on('export-complete', () => {
+function resetExport() {
     exportStore.setStatus(t('export.export'))
     exportStore.setProgress(0, 1)
     exportStore.running = false
+}
+
+function handleExportError(message) {
+    cancelAllHidden()
+    appStore.containers.forEach(c => c.setAutoUpdate(true))
+    resetExport()
+    alert(message)
+}
+
+ipcRenderer.on('export-complete', resetExport)
+ipcRenderer.on('export-error', (_event, message) => {
+    handleExportError(message)
 })
 
 window.onerror = function (message) {
@@ -183,111 +204,123 @@ window.onerror = function (message) {
     }
 }
 
-function loadFiles(fileUrls) {
-    pixiApp.loader
-        .reset()
-        .add(fileUrls)
-        .load(onLoaded)
+const pendingLoads = new WeakMap()
+
+function loadLegacySpine(filePath) {
+    return new Promise((resolve, reject) => {
+        const loader = configureAssetLoader(new PIXI.Loader())
+        loader.add(filePath).load((_, resources) => {
+            try {
+                const resource = resources[filePath]
+                if (resource.error) throw resource.error
+                const textures = resource.spineAtlas.pages.map(page => page.baseTexture)
+                resolve({model: new Spine(resource.spineData), textures})
+            } catch (error) {
+                reject(error)
+            }
+        })
+    })
 }
 
-function onLoaded(loader, res) {
+function modelSlots(model) {
+    if (!model.setSlotOpacity) return model.skeleton.slots
+    return model.skeleton.slots.map(slot => {
+        const opacity = ref()
+        function setOpacity(value) {
+            opacity.value = value
+            model.setSlotOpacity(slot, value)
+        }
+        return {
+            data: slot.data,
+            get attachment() { return slot.getAttachment?.() ?? slot.attachment },
+            color: {
+                get a() { return opacity.value ?? model.getSlotOpacity(slot) },
+                set a(value) { setOpacity(value) }
+            },
+            resetOpacity() { setOpacity(undefined) }
+        }
+    })
+}
+
+async function loadFiles(filePaths) {
     const activeContainer = appStore.getActive()
+    const append = appStore.superposition
+    const request = Symbol()
+    pendingLoads.set(activeContainer, request)
+
+    const results = await Promise.allSettled(filePaths.map(async filePath => {
+        const version = await readSpineVersion(filePath)
+        const [major, minor] = version.split('.').map(Number)
+        if (major === 4 && (minor === 2 || minor === 3)) {
+            const model = await loadModernSpine(filePath, version, activeContainer.data.alphaMode)
+            return {model, textures: []}
+        }
+        if (major > 4 || (major === 4 && minor > 3)) {
+            throw new Error(`${t('error.unsupportedVersionError')} ${version}`)
+        }
+        return loadLegacySpine(filePath)
+    }))
+
+    if (pendingLoads.get(activeContainer) !== request || !appStore.containers.includes(activeContainer)) {
+        results.forEach(result => {
+            if (result.status === 'fulfilled') result.value.model.destroy({children: true})
+        })
+        return
+    }
+    pendingLoads.delete(activeContainer)
 
     const {alphaMode, zoom, timeScale, defaultMix, position} = activeContainer.data
     const {skins, animations, slots} = toRefs(activeContainer.data)
+    const newSkins = append ? [...skins.value] : []
+    let newAnimations = append && activeContainer.spineVersion.value ? [...animations.value] : null
+    const newSlots = append ? [...slots.value] : []
+    const newTextures = append ? [...activeContainer.textures] : []
+    const loadedModels = []
+    const failures = []
 
-    const newSkins = appStore.superposition ? [...skins.value] : []
-    const newAnimations = appStore.superposition ? [...animations.value] : []
-    const newSlots = appStore.superposition ? [...slots.value] : []
-    const newTextures = appStore.superposition ? activeContainer.textures : []
-
-    const validSkeletonAnimations = []
-
-    for (const key in res) {
-        if (key.endsWith('skel') || key.endsWith('json')) {
-            const splitText = key.split('/')
-            activeContainer.name = splitText[splitText.length - 1].split('.')[0]
-            try {
-                res[key].spineAtlas.pages.forEach(p => {
-                    p.baseTexture.alphaMode = alphaMode
-                    newTextures.push(p.baseTexture)
-                });
-                const skeletonAnimation = new Spine(res[key].spineData)
-                skeletonAnimation.position.set(position.x, position.y)
-                skeletonAnimation.scale.set(zoom)
-                skeletonAnimation.state.timeScale = timeScale
-                skeletonAnimation.state.data.defaultMix = defaultMix
-                skeletonAnimation.autoUpdate = true
-
-                const currentSkins = skeletonAnimation.spineData.skins.map(s => s.name)
-                const currentAnimations = skeletonAnimation.spineData.animations.map(a => {
-                    return {
-                        name: a.name,
-                        duration: a.duration
-                    }
-                });
-
-                [].push.apply(newSkins, currentSkins.filter(s => !newSkins.includes(s)))
-                if (newAnimations.length === 0) {
-                    [].push.apply(newAnimations, currentAnimations)
-                
-                    const toRemoveIndex = []
-                    for (let i = 0; i < newAnimations.length; i++) {
-                        if (!currentAnimations.map(a => a.name).includes(newAnimations[i].name)) {
-                            toRemoveIndex.push(i)
-                        }
-                    }
-                    for (let i = toRemoveIndex.length - 1; i > -1; i--) {
-                        newAnimations.splice(toRemoveIndex[i], 1)
-                    }
-                }
-                [].push.apply(newSlots, skeletonAnimation.skeleton.slots)
-                validSkeletonAnimations.push(skeletonAnimation)
-            } catch (e) {
-                console.error(e)
-                const splitText = key.split('/')
-                alert('Load failed: ' + splitText[splitText.length - 1])
-            }
+    results.forEach((result, index) => {
+        const name = filePaths[index].split(/[\\/]/).pop()
+        if (result.status === 'rejected') {
+            console.error('Spine load failed', filePaths[index], result.reason)
+            failures.push(`${name}: ${result.reason.message ?? result.reason}`)
+            return
         }
-    }
-    if (validSkeletonAnimations.length > 0) {
-        if (!appStore.superposition) {
-            activeContainer.stage.removeChildren()
-            if (activeContainer.background) activeContainer.stage.addChild(activeContainer.background)
-        }
-        activeContainer.spineVersion.value = validSkeletonAnimations[0].spineData.version
-        validSkeletonAnimations.forEach(a => activeContainer.stage.addChild(a))
+        const {model, textures} = result.value
+        activeContainer.name = name.replace(/\.(skel|json)$/i, '')
+        model.position.set(position.x, position.y)
+        model.scale.set(zoom)
+        model.state.timeScale = timeScale
+        model.state.data.defaultMix = defaultMix
+        model.autoUpdate = true
+        model.setAlphaMode?.(alphaMode)
+        textures.forEach(texture => { texture.alphaMode = alphaMode })
+        newTextures.push(...textures)
+
+        newSkins.push(...model.spineData.skins.map(s => s.name).filter(s => !newSkins.includes(s)))
+        const currentAnimations = model.spineData.animations.map(({name, duration}) => ({name, duration}))
+        newAnimations = newAnimations === null ? currentAnimations : newAnimations.filter(animation =>
+            currentAnimations.some(current => current.name === animation.name))
+        newSlots.push(...modelSlots(model))
+        loadedModels.push(model)
+    })
+
+    if (loadedModels.length > 0) {
+        if (!append) activeContainer.clearModels()
+        loadedModels.forEach(model => activeContainer.stage.addChild(model))
+        activeContainer.spineVersion.value = [...new Set(activeContainer.stage.children
+            .filter(model => model.spineData)
+            .map(model => model.spineData.version))].join(' / ')
         skins.value = newSkins
         animations.value = newAnimations
-        slots.value = newSlots.sort(slotCompare)
+        slots.value = newSlots.sort((a, b) => a.data.name.localeCompare(b.data.name))
         activeContainer.textures = newTextures
         activeContainer.data.tracks.length = 0
         activeContainer.data.queue.forEach(q => q.length = 0)
-        appStore.items[appStore.activeIndex] = activeContainer.name
-        
-        // 通知Scene组件更新骨骼名称标签
-        // 延迟执行，确保Spine模型已经完全加载到舞台
-        setTimeout(() => {
-            console.log("App.vue: 加载完成，更新骨骼名称标签");
-            if (mainStage.value && mainStage.value.updateSpineModels) {
-                mainStage.value.updateSpineModels();
-            }
-        }, 200); // 增加延迟时间，确保模型完全加载
+        appStore.items[appStore.containers.indexOf(activeContainer)] = activeContainer.name
+        mainStage.value?.updateSpineModels()
+        pixiApp.render()
     }
-
-    function slotCompare(slot1, slot2) {
-        if (!slot1?.data.name || !slot2?.data.name) {
-            return 0
-        }
-        if (slot1.data.name > slot2.data.name) {
-            return 1
-        }
-        if (slot1.data.name < slot2.data.name) {
-            return -1
-        }
-        return 0
-    }
-
+    if (failures.length) alert(`${t('error.spineFileError')}\n${failures.join('\n')}`)
 }
 
 
@@ -309,7 +342,7 @@ onMounted(() => {
     getById('main').addEventListener('drop', (ev) => {
         ev.preventDefault()
         isShowMask.value = false
-        const filePaths = Array.from(ev.dataTransfer.files).map(f => f.path).filter(p => p.endsWith('skel') || p.endsWith('json'))
+        const filePaths = Array.from(ev.dataTransfer.files).map(f => f.path).filter(isSkeletonFile)
         if (filePaths.length > 0) {
             const fileUrls = getUrlsByPaths(filePaths)
             loadFiles(fileUrls)

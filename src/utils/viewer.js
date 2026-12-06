@@ -1,6 +1,9 @@
 import * as PIXI from "pixi.js";
 import {computed, reactive, ref} from "vue";
-import {Spine} from "pixi-spine";
+
+function isSpineModel(child) {
+    return Boolean(child.spineData && child.skeleton && child.state)
+}
 
 export class Container {
     constructor(x, y, name) {
@@ -17,7 +20,7 @@ export class Container {
                         return this.data.position._x
                     },
                     set: (x) => {
-                        this.stage.children.forEach(a => a instanceof Spine && (a.x = x))
+                        this.models.forEach(model => model.x = x)
                         this.data.position._x = x
                     }
                 }),
@@ -27,7 +30,7 @@ export class Container {
                         return this.data.position._y
                     },
                     set: (y) => {
-                        this.stage.children.forEach(a => a instanceof Spine && (a.y = y))
+                        this.models.forEach(model => model.y = y)
                         this.data.position._y = y
                     }
                 })
@@ -38,7 +41,7 @@ export class Container {
                     return this.data._zoom
                 },
                 set: (value) => {
-                    this.stage.children.forEach(a => a instanceof Spine && a.scale.set(value))
+                    this.models.forEach(model => model.scale.set(value))
                     this.data._zoom = value
                 }
             }),
@@ -48,9 +51,7 @@ export class Container {
                     return this.data._timeScale
                 },
                 set: (value) => {
-                    this.stage.children.forEach(a => {
-                        a.state.timeScale = value
-                    })
+                    this.models.forEach(model => model.state.timeScale = value)
                     this.data._timeScale = value
                 }
             }),
@@ -60,9 +61,7 @@ export class Container {
                     return this.data._defaultMix
                 },
                 set: (value) => {
-                    this.stage.children.forEach(a => {
-                        a.state.data.defaultMix = value
-                    })
+                    this.models.forEach(model => model.state.data.defaultMix = value)
                     this.data._defaultMix = value
                 }
             }),
@@ -76,6 +75,7 @@ export class Container {
                         t.alphaMode = value
                         t.update()
                     })
+                    this.models.forEach(model => model.setAlphaMode?.(value))
                     this.data._alphaMode = value
                 }
             }),
@@ -95,55 +95,58 @@ export class Container {
         this.data.queue.checked = 0
     }
 
+    get models() {
+        return this.stage.children.filter(isSpineModel)
+    }
+
+    clearModels() {
+        this.models.forEach(model => {
+            this.stage.removeChild(model)
+            model.destroy()
+        })
+        this.textures = []
+    }
+
     setSkin(skinName) {
-        this.stage.children.forEach(a => {
-            if (a.skeleton?.data.skins.some(s => s.name === skinName)) {
-                a.skeleton.setSkinByName(skinName)
-                a.skeleton.setSlotsToSetupPose()
+        this.models.forEach(model => {
+            if (model.skeleton.data.skins.some(skin => skin.name === skinName)) {
+                const {skeleton} = model
+                if (model.modernVersion === '4.3') {
+                    skeleton.setSkin(skinName)
+                } else {
+                    skeleton.setSkinByName(skinName)
+                }
+                skeleton.setSlotsToSetupPose()
             }
         })
     }
 
     setAnimation(trackIndex, animationName, loop) {
-        this.stage.children.forEach(a => {
-            a.state?.setAnimation(trackIndex, animationName, loop)
-        })
+        return this.models.map(model => model.state.setAnimation(trackIndex, animationName, loop))[0]
     }
 
     addAnimation(trackIndex, animationName, loop) {
-        this.stage.children.forEach(a => {
-            a.state?.addAnimation(trackIndex, animationName, loop, 0)
-        })
+        return this.models.map(model => model.state.addAnimation(trackIndex, animationName, loop, 0))[0]
     }
 
     setEmptyAnimation(trackIndex, mixTime) {
-        this.stage.children.forEach(a => {
-            a.state?.setEmptyAnimation(trackIndex, mixTime)
-        })
+        this.models.forEach(model => model.state.setEmptyAnimation(trackIndex, mixTime))
     }
 
     addEmptyAnimation(trackIndex, mixTime) {
-        this.stage.children.forEach(a => {
-            a.state?.addEmptyAnimation(trackIndex, mixTime, 0)
-        })
+        this.models.forEach(model => model.state.addEmptyAnimation(trackIndex, mixTime, 0))
     }
 
     pauseAnimation() {
-        this.stage.children.forEach(a => {
-            a.state && (a.state.timeScale = 0)
-        })
+        this.models.forEach(model => model.state.timeScale = 0)
     }
 
     setAutoUpdate(value) {
-        this.stage.children.forEach(a => {
-            a.autoUpdate = value
-        })
+        this.models.forEach(model => model.autoUpdate = value)
     }
 
     update(delta) {
-        this.stage.children.forEach(a => {
-            a.update?.(delta)
-        })
+        this.models.forEach(model => model.update(delta))
     }
 
     setBackgroundImage(url, x, y) {
@@ -181,53 +184,32 @@ export class Container {
 
     playAnimationQueue(onComplete = console.log) {
         const info = this.getQueueInfo()
-        if (info.animationNumber === 0 || info.totalDuration === 0) return
-        // TODO: clear existed track
+        if (!this.models.length || info.animationNumber === 0 || info.totalDuration === 0) return
 
-        for (let i = 0; i < 7; i++) {
-            if (this.data.queue[i].length === 0) continue
+        this.data.queue.forEach((queue, trackIndex) => {
+            const animations = queue.filter(animation => animation.name != null)
+            if (!animations.length) return
 
-            this.setAnimation(i, this.data.queue[i][0].name, false)
-
-            for (let j = 1; j < this.data.queue[i].length - 1; j++) {
-                this.addAnimation(i, this.data.queue[i][j].name, false)
+            let lastEntry = this.setAnimation(trackIndex, animations[0].name, false)
+            for (const animation of animations.slice(1)) {
+                lastEntry = this.addAnimation(trackIndex, animation.name, false)
             }
 
-            const lastAnimation = this.data.queue[i][this.data.queue[i].length - 1].name
-            switch (lastAnimation) {
-                case null:
-                    this.addEmptyAnimation(i, this.data.defaultMix)
-                    break
-                case undefined:
-                    let animationIndex = 0
-                    const spineIndex = this.background ? 1 : 0
-                    this.stage.children[spineIndex].state.tracks[i].listener = {
-                        complete: () => {
-                            if (animationIndex++ === this.data.queue[i].length - 2) {
-                                this.stage.alpha = 0
-                                this.stage.children[spineIndex].state.tracks[i].listener = null
-                            }
-                        }
-                    }
-                    break
-                default:
-                    if (this.data.queue[i].length > 1) {
-                        this.addAnimation(i, lastAnimation, false)
-                    }
+            const endMode = queue[queue.length - 1].name
+            if (endMode === null) {
+                this.addEmptyAnimation(trackIndex, this.data.defaultMix)
             }
-            if (i === info.trackIndex) {
-                let animationIndex = 0
-                const spineIndex = this.background ? 1 : 0
-                this.stage.children[spineIndex].state.tracks[i].listener = {
+
+            if (endMode === undefined || trackIndex === info.trackIndex) {
+                lastEntry.listener = {
                     complete: () => {
-                        if (++animationIndex === info.animationNumber) {
-                            onComplete()
-                            this.stage.children[spineIndex].state.tracks[i].listener = null
-                        }
+                        lastEntry.listener = null
+                        if (endMode === undefined) this.stage.alpha = 0
+                        if (trackIndex === info.trackIndex) onComplete()
                     }
                 }
             }
-        }
+        })
     }
 
     addToQueue(trackIndex, animationName) {

@@ -25,6 +25,8 @@
     "concurrently": "^8.2.2",
     "electron": "^30.0.1",
     "electron-builder": "^24.13.3",
+    "spine-webgl-42": "npm:@esotericsoftware/spine-webgl@4.2.120",
+    "spine-webgl-43": "npm:@esotericsoftware/spine-webgl@4.3.13",
     "vite": "^5.0.11",
     "wait-on": "^7.2.0"
   },

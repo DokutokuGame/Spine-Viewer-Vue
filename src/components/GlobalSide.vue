@@ -66,7 +66,7 @@
             </button>
         </div>
         <div class="row">
-            <button @click="reloadTexture" title="Reload Texture" class="side-button-big">
+            <button @click="reloadTexture" :disabled="reloadingTextures" title="Reload Texture" class="side-button-big">
                 {{ $t('globalSide.reloadTexture') }}
             </button>
         </div>
@@ -87,6 +87,7 @@
 
 <script setup>
 import ItemBar from "@/components/ItemList.vue";
+import {BaseTexture, Loader, Texture} from "pixi.js";
 import {inject, ref} from "vue";
 import {useSceneStore} from "@/stores/scene";
 import {useAppStore} from "@/stores/app";
@@ -99,6 +100,7 @@ const sceneStore = useSceneStore()
 const exportStore = useExportStore()
 
 let displayClass = ref('show')
+const reloadingTextures = ref(false)
 
 const {
     addContainer,
@@ -126,67 +128,71 @@ const saveImage = () => {
     })
 }
 
-const reloadTexture = () => {
-    const baseTextures = {}
+async function reloadTexture() {
+    if (reloadingTextures.value) return
+
     const container = appStore.getActive()
-    container.textures.forEach(texture => {
-        const url = texture.resource.url
-        baseTextures[url] = url.split('?')[0]
-    })
-    pixiApp.loader.reset().add(Object.values(baseTextures).map(path => ({
-        name: path,
-        url: path
-    }))).load((loader, resources) => {
-        container.textures = Object.values(resources).map(res => res.texture.baseTexture)
-        container.textures.forEach(texture => {
-            texture.alphaMode = container.data.alphaMode
-            texture.update()
-        })
-        for (const url in baseTextures) {
-            const path = baseTextures[url]
-            baseTextures[url] = resources[path].texture.baseTexture
+    reloadingTextures.value = true
+    try {
+        const results = await Promise.allSettled([
+            reloadLegacyTextures(container),
+            ...container.models.filter(model => model.reloadTextures)
+                .map(model => model.reloadTextures())
+        ])
+        const failure = results.find(result => result.status === 'rejected')
+        if (failure) throw failure.reason
+    } catch (error) {
+        console.error(error)
+        alert(error.message)
+    } finally {
+        reloadingTextures.value = false
+    }
+}
+
+async function reloadLegacyTextures(container) {
+    const originalTextures = container.textures
+    const paths = [...new Set(originalTextures.map(texture => texture.resource.url.split('?')[0]))]
+    if (!paths.length) return
+
+    const loader = new Loader()
+    loader.defaultQueryString = 'reload=' + Date.now()
+    loader.use((resource, next) => {
+        for (const key of [resource.name, resource.url]) {
+            Texture.removeFromCache(key)
+            BaseTexture.removeFromCache(key)
         }
-        container.stage.children.forEach(spine => {
-            spine.skeleton.slots.forEach(slot => {
-                const region = slot.attachment?.region
-                if (region && region.texture) {
-                    const {url} = region.texture.baseTexture.resource
-                    const baseTexture = baseTextures[url]
-                    if (!baseTexture) return
-                    region.page.baseTexture = baseTexture
-                    region.texture.baseTexture = baseTexture
-                    region.texture.update()
-                }
-            })
-        })
+        next()
     })
 
-    // container.stage.children.forEach(a => {
-    //     const baseTextures = {}
-    //     const slots = a.skeleton.slots
-    //     slots.forEach(slot => {
-    //         const resource = slot.attachment?.region?.texture.baseTexture.resource
-    //         if (resource) {
-    //             textures[resource.url] = resource.url.split('?')[0]
-    //         }
-    //     })
-    //     pixiApp.loader.reset().add(Object.values(baseTextures).map(path => ({
-    //         name: path,
-    //         url: path
-    //     }))).load((loader, resources) => {
-    //         slots.forEach(slot => {
-    //             const region = slot.attachment?.region
-    //             if (region && region.texture) {
-    //                 const textureUrl = baseTextures[region.texture.baseTexture.resource.url]
-    //                 if (!textureUrl) return
-    //                 const baseTexture = resources[textureUrl].texture.baseTexture
-    //                 region.page.baseTexture = baseTexture
-    //                 region.texture.baseTexture = baseTexture
-    //                 region.texture.update()
-    //             }
-    //         })
-    //     })
-    // })
+    try {
+        const resources = await new Promise(resolve => {
+            loader.add(paths).load((_loader, resources) => resolve(resources))
+        })
+        if (container.textures !== originalTextures) return
+
+        const replacements = new Map(paths.map(path => {
+            const replacement = resources[path]?.texture?.baseTexture
+            if (!replacement) throw new Error('Texture load failed: ' + path)
+            replacement.alphaMode = container.data.alphaMode
+            replacement.update()
+            return [path, replacement]
+        }))
+
+        for (const model of container.models.filter(model => !model.reloadTextures)) {
+            for (const slot of model.skeleton.slots) {
+                const region = slot.attachment?.region
+                const url = region?.texture?.baseTexture?.resource?.url
+                const replacement = url && replacements.get(url.split('?')[0])
+                if (!replacement) continue
+                region.page.baseTexture = replacement
+                region.texture.baseTexture = replacement
+                region.texture.update()
+            }
+        }
+        container.textures = [...replacements.values()]
+    } finally {
+        loader.destroy()
+    }
 }
 
 </script>
