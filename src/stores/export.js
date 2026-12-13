@@ -12,6 +12,7 @@ export const useExportStore = defineStore('export', () => {
         framerate: 24,
         filename: 'output',
         path: '',
+        limitSize: false,
     })
     let progress = reactive({
         current: 0,

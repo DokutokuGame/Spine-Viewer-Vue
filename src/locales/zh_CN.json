@@ -35,7 +35,9 @@
     "close": "关闭",
     "export": "导出",
     "rendering": "渲染中",
-    "composing": "合成中"
+    "composing": "合成中",
+    "limitSize": "限制 ≤ 20MB",
+    "limitSizeTip": "导出文件超过 20MB 时自动压缩至 20MB 以内"
   },
   "globalSide": {
     "backgroundColor": "背景色",

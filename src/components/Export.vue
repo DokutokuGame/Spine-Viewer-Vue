@@ -8,6 +8,9 @@
                 <label for="export-path" title="Output directory">
                     {{ $t('export.outputDirectory') }}:&nbsp;&nbsp;
                 </label>
+                <label for="export-limit-size" :title="$t('export.limitSizeTip')">
+                    {{ $t('export.limitSize') }}:&nbsp;&nbsp;
+                </label>
             </div>
             <div class="export-option input">
                 <select id="export-format" v-model="store.options.format">
@@ -25,6 +28,11 @@
                            spellcheck="false">
                     <button @click="selectExportPath()" title="Select">{{ $t('export.select') }}</button>
                 </span>
+                <label class="limit-size-toggle" :title="$t('export.limitSizeTip')">
+                    <input type="checkbox" id="export-limit-size"
+                           v-model="store.options.limitSize"
+                           :disabled="store.options.format === 'PNG-SEQ'">
+                </label>
             </div>
             <span class="export-progress-show">
                 <span class="export-progress-wrapper">
@@ -49,7 +57,8 @@ const store = useExportStore()
 const emit = defineEmits(['exportAnimation'])
 
 const selectExportPath = async () => {
-    store.options.path = await ipcRenderer.invoke('select-export-path')
+    const selected = await ipcRenderer.invoke('select-export-path')
+    if (selected) store.options.path = selected
 }
 
 const formats = {
@@ -76,7 +85,7 @@ const formats = {
     padding: 30px;
     color: white;
     width: 450px;
-    height: 300px;
+    height: 340px;
     display: flex;
     flex-direction: row;
     background-color: #3a3a3a;
@@ -121,6 +130,23 @@ const formats = {
     display: flex;
     justify-content: center;
     align-items: center;
+}
+
+.limit-size-toggle {
+    display: flex;
+    align-items: center;
+    height: 24px;
+    cursor: pointer;
+}
+
+.limit-size-toggle input[type='checkbox'] {
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+}
+
+.limit-size-toggle input[type='checkbox']:disabled {
+    cursor: not-allowed;
 }
 
 .export-option input[type='text'] {

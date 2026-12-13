@@ -35,7 +35,9 @@
     "close": "Close",
     "export": "Export",
     "rendering": "Rendering",
-    "composing": "Composing"
+    "composing": "Composing",
+    "limitSize": "Limit ≤ 20MB",
+    "limitSizeTip": "Automatically compress output to stay under 20MB"
   },
   "globalSide": {
     "backgroundColor": "BG",

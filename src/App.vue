@@ -111,9 +111,9 @@ const exportAnimation = () => {
         }
     })
 
-    let {format, framerate, filename, path} = exportStore.options
+    let {format, framerate, filename, path, limitSize} = exportStore.options
 
-    if (!standard.duration || !path) return
+    if (!Number.isFinite(standard.duration) || standard.duration <= 0 || !path) return
 
     appStore.containers.forEach(c => c.setAutoUpdate(false))
     if (Number.isNaN(framerate) || framerate < 1 || framerate > 60) {
@@ -121,9 +121,10 @@ const exportAnimation = () => {
     }
     filename = filename.trim() === '' ? 'out' : filename
     const delta = 1 / framerate
+    const totalFrames = Math.max(1, Math.floor(standard.duration / delta))
 
     exportStore.running = true
-    exportStore.setProgress(0, Math.floor(standard.duration / delta))
+    exportStore.setProgress(0, totalFrames)
     exportStore.setStatus(t('export.rendering'))
 
     ipcRenderer.invoke('prepare-export').then(() => {
@@ -137,7 +138,15 @@ const exportAnimation = () => {
 
     function animate() {
         if (exportStore.renderComplete()) {
-            ipcRenderer.invoke('compose', {format, framerate, filename, path})
+            ipcRenderer.invoke('compose', {
+                format,
+                framerate,
+                filename,
+                path,
+                limitSize: Boolean(limitSize),
+                maxSizeMB: 20,
+                frameCount: totalFrames
+            })
                 .catch(error => handleExportError(error.message))
             exportStore.setStatus(t('export.composing'))
             appStore.containers.forEach(c => {
